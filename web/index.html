@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>CroutePlanner</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px system-ui, sans-serif; }
+  body { display: flex; }
+  #map { flex: 1; }
+  #panel { width: 340px; padding: 12px; box-sizing: border-box; overflow-y: auto; border-left: 1px solid #ccc; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  label, select, button { font: inherit; }
+  .row { margin: 8px 0; display: flex; gap: 8px; align-items: center; }
+  button { padding: 4px 10px; cursor: pointer; }
+  #status { font-weight: 600; }
+  #status.err { color: #b00020; }
+  #status.ok { color: #1b6e20; }
+  #stats div { margin: 2px 0; }
+  details { margin-top: 8px; }
+  pre { background: #f4f4f4; padding: 6px; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; margin: 4px 0; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1>CroutePlanner <small id="region"></small></h1>
+  <div class="row">
+    <label for="mode">Straßen:</label>
+    <select id="mode"></select>
+  </div>
+  <div>1. Klick: Start, 2. Klick: Ziel, weitere Klicks verschieben das Ziel. Marker sind verschiebbar.</div>
+  <div class="row">
+    <button id="go" disabled>Route berechnen</button>
+    <button id="rerun" disabled title="Neu kompilieren und mit den aktuellen Einstellungen neu starten">C neu starten</button>
+    <button id="reset">Zurücksetzen</button>
+  </div>
+  <div id="status">Start auf der Karte anklicken.</div>
+  <div id="stats"></div>
+  <details id="d-gcc"><summary>gcc</summary><pre id="gcc"></pre></details>
+  <details id="d-out"><summary>C-Programm stdout</summary><pre id="stdout"></pre></details>
+  <details id="d-err"><summary>C-Programm stderr</summary><pre id="stderr"></pre></details>
+</div>
+<script>
+const map = L.map('map');
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+const $ = id => document.getElementById(id);
+let start = null, end = null, busy = false;
+const result = L.layerGroup().addTo(map);  // route + snapped points
+
+fetch('/api/info').then(r => r.json()).then(info => {
+  $('region').textContent = info.region;
+  map.fitBounds(info.bounds);
+  for (const [key, name] of Object.entries(info.modes)) $('mode').add(new Option(name, key));
+});
+
+function makeMarker(latlng, label) {
+  const m = L.marker(latlng, { draggable: true }).addTo(map);
+  m.bindTooltip(label, { permanent: true, direction: 'top', offset: [-15, -15] });
+  m.on('dragend', compute);
+  return m;
+}
+
+map.on('click', e => {
+  if (!start) { start = makeMarker(e.latlng, 'Start'); setStatus('Ziel anklicken.'); }
+  else if (!end) end = makeMarker(e.latlng, 'Ziel');
+  else end.setLatLng(e.latlng);
+  $('go').disabled = $('rerun').disabled = !end;
+  if (end) compute();
+});
+
+$('mode').onchange = () => { if (end) compute(); };
+$('go').onclick = () => compute();
+$('rerun').onclick = () => compute(true);
+$('reset').onclick = () => {
+  for (const m of [start, end]) if (m) map.removeLayer(m);
+  start = end = null;
+  result.clearLayers();
+  $('go').disabled = $('rerun').disabled = true;
+  $('stats').textContent = '';
+  for (const id of ['gcc', 'stdout', 'stderr']) $(id).textContent = '';
+  setStatus('Start auf der Karte anklicken.');
+};
+
+function setStatus(text, cls = '') { $('status').textContent = text; $('status').className = cls; }
+
+function stat(text) { const d = document.createElement('div'); d.textContent = text; $('stats').append(d); }
+
+async function compute(recompile = false) {
+  if (!start || !end || busy) return;
+  busy = true;
+  setStatus('Berechne ... (erster Aufruf je Modus baut den Graph)');
+  const p = m => [m.getLatLng().lat, m.getLatLng().lng];
+  let res;
+  try {
+    const r = await fetch('/api/route', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: $('mode').value, start: p(start), end: p(end), recompile: recompile === true })
+    });
+    res = await r.json();
+  } catch (ex) {
+    res = { error: 'Server nicht erreichbar: ' + ex };
+  } finally {
+    busy = false;
+  }
+  show(res);
+}
+
+function show(res) {
+  result.clearLayers();
+  $('stats').textContent = '';
+  for (const [m, s] of [[start, res.start], [end, res.end]]) {
+    if (!s) continue;
+    L.circleMarker(s.pos, { radius: 5, color: '#333' }).bindTooltip('Knoten ' + s.id).addTo(result);
+    L.polyline([m.getLatLng(), s.pos], { color: '#333', dashArray: '4 4', weight: 1 }).addTo(result);
+  }
+  if (res.graph) stat(`Graph: ${res.graph.nodes} Knoten, ${res.graph.edges} Kanten`);
+  if (res.start) stat(`Start-Knoten: ${res.start.id}, Ziel-Knoten: ${res.end.id}`);
+  const c = res.c || {};
+  if (c.seconds !== undefined) stat(`C-Laufzeit: ${c.seconds} s, Exit-Code ${c.returncode}`);
+  if (c.args) stat(`Argumente: ${c.args.join(' ')}`);
+  if (res.route) {
+    L.polyline(res.route.coords, { color: '#d33', weight: 5, opacity: 0.8 }).addTo(result);
+    stat(`Route: ${(res.route.length_m / 1000).toFixed(2)} km, ${res.route.nodes} Knoten`);
+  }
+  const gcc = c.gcc || {};
+  $('gcc').textContent = gcc.compiled ? (gcc.command + '\n' + (gcc.output || '(keine Warnungen)')) : (gcc.output || 'nicht neu kompiliert');
+  $('stdout').textContent = c.stdout || '';
+  $('stderr').textContent = c.stderr || '';
+  $('d-gcc').open = !!(gcc.output && gcc.output.trim());
+  $('d-err').open = !!(c.stderr && c.stderr.trim());
+  if (res.error) setStatus(res.error, 'err');
+  else if (res.route) setStatus('Route gefunden.', 'ok');
+  else setStatus('Keine Route.', 'err');
+}
+</script>
+</body>
+</html>
